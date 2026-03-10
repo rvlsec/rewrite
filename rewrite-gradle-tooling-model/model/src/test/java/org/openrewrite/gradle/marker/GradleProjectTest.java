@@ -367,4 +367,483 @@ class GradleProjectTest {
               .anyMatch(dep -> dep.findAttribute(ProjectAttribute.class).isPresent() && "a".equals(dep.getGav().getArtifactId()));
         }
     }
+
+    @SuppressWarnings("NotNullFieldNotInitialized")
+    @Nested
+    @DisabledIf("org.openrewrite.gradle.marker.GradleProjectTest#gradleOlderThan8")
+    class springDependencyManagement {
+        @TempDir
+        static Path dir;
+
+        static GradleProject gradleProject;
+
+        //language=groovy
+        static String buildGradle = """
+          plugins {
+              id 'java'
+              id 'org.springframework.boot' version '3.4.3'
+              id 'io.spring.dependency-management' version '1.1.7'
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencyManagement {
+              overriddenByDependencies = false
+              imports {
+                  mavenBom 'org.junit:junit-bom:5.11.4'
+              }
+              dependencies {
+                  dependency 'javax.validation:validation-api:2.0.1.Final'
+              }
+          }
+
+          dependencies {
+              implementation 'com.fasterxml.jackson.core:jackson-databind'
+              implementation 'com.fasterxml.jackson.core:jackson-core:2.99.0'
+              implementation 'javax.validation:validation-api'
+              implementation 'com.google.guava:guava:33.0.0-jre'
+              implementation 'org.springframework.boot:spring-boot-starter-web'
+              implementation 'org.springframework.boot:spring-boot-starter-json:3.99.0'
+          }
+          """;
+
+        //language=groovy
+        static String settingsGradle = """
+          rootProject.name = "sample"
+          """;
+
+        @BeforeAll
+        static void gradleProject() throws IOException {
+            try (InputStream is = new ByteArrayInputStream(buildGradle.getBytes(StandardCharsets.UTF_8))) {
+                Files.write(dir.resolve("build.gradle"), readAllBytes(is));
+            }
+            try (InputStream is = new ByteArrayInputStream(settingsGradle.getBytes(StandardCharsets.UTF_8))) {
+                Files.write(dir.resolve("settings.gradle"), readAllBytes(is));
+            }
+
+            OpenRewriteModel model = OpenRewriteModelBuilder.forProjectDirectory(dir.toFile(), dir.resolve("build.gradle").toFile());
+            gradleProject = model.getGradleProject();
+        }
+
+        @Test
+        void capturesManagedVersionsFromBom() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "com.fasterxml.jackson.core", "jackson-databind"))
+              .as("Spring Boot BOM should contribute jackson-databind to managed versions")
+              .isNotNull();
+        }
+
+        @Test
+        void capturesManagedVersionsFromExplicitEntries() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "javax.validation", "validation-api"))
+              .as("Explicit dependencyManagement entry should be captured")
+              .isEqualTo("2.0.1.Final");
+        }
+
+        @Test
+        void capturesManagedVersionsFromImportedBom() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "org.junit.jupiter", "junit-jupiter"))
+              .as("BOM imported via dependencyManagement imports should contribute managed versions")
+              .isEqualTo("5.11.4");
+        }
+
+        @Test
+        void notManagedReturnsNull() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "com.example", "does-not-exist"))
+              .isNull();
+        }
+
+        @Test
+        void projectDependencyNotManagedReturnsNull() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "com.google.guava", "guava"))
+              .as("Dependency declared in the project but not managed by the Spring plugin should return null")
+              .isNull();
+        }
+
+        @Test
+        void managedVersionReturnedEvenWhenDeclaredVersionIsNewer() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            String managedVersion = sdm.getManagedVersion(null, "com.fasterxml.jackson.core", "jackson-core");
+            assertThat(managedVersion)
+              .as("With overriddenByDependencies=false, managed version should be the BOM version, not the declared 2.99.0")
+              .isNotNull()
+              .isNotEqualTo("2.99.0");
+        }
+
+        @Test
+        void springBootStarterManagedWithAndWithoutVersion() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            String withoutVersion = sdm.getManagedVersion(null, "org.springframework.boot", "spring-boot-starter-web");
+            String withVersion = sdm.getManagedVersion(null, "org.springframework.boot", "spring-boot-starter-json");
+            assertThat(withoutVersion)
+              .as("Spring Boot starter without version should be managed")
+              .isNotNull()
+              .isEqualTo("3.4.3");
+            assertThat(withVersion)
+              .as("With overriddenByDependencies=false, Spring Boot starter with explicit version should still report the managed version")
+              .isEqualTo(withoutVersion);
+        }
+
+        @Test
+        void overriddenByDependenciesIsFalse() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.isOverriddenByDependencies())
+              .as("overriddenByDependencies should be false as configured")
+              .isFalse();
+        }
+
+        @Test
+        void serializable() throws IOException {
+            ObjectMapper m = new RecipeSerializer().getMapper();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            m.writeValue(baos, gradleProject);
+            ByteArrayInputStream bais = new ByteArrayInputStream(baos.toByteArray());
+            GradleProject roundTripped = m.readValue(bais, GradleProject.class);
+            assertThat(roundTripped).isEqualTo(gradleProject);
+        }
+    }
+
+    @SuppressWarnings("NotNullFieldNotInitialized")
+    @Nested
+    @DisabledIf("org.openrewrite.gradle.marker.GradleProjectTest#gradleOlderThan8")
+    class springDependencyManagementOverriddenByDependencies {
+        @TempDir
+        static Path dir;
+
+        static GradleProject gradleProject;
+
+        //language=groovy
+        static String buildGradle = """
+          plugins {
+              id 'java'
+              id 'org.springframework.boot' version '3.4.3'
+              id 'io.spring.dependency-management' version '1.1.7'
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencyManagement {
+              imports {
+                  mavenBom 'org.junit:junit-bom:5.11.4'
+              }
+              dependencies {
+                  dependency 'javax.validation:validation-api:2.0.1.Final'
+              }
+          }
+
+          dependencies {
+              implementation 'com.fasterxml.jackson.core:jackson-databind'
+              implementation 'com.fasterxml.jackson.core:jackson-core:2.99.0'
+              implementation 'javax.validation:validation-api'
+              implementation 'com.google.guava:guava:33.0.0-jre'
+              implementation 'org.springframework.boot:spring-boot-starter-web'
+              implementation 'org.springframework.boot:spring-boot-starter-json:3.99.0'
+          }
+          """;
+
+        //language=groovy
+        static String settingsGradle = """
+          rootProject.name = "sample"
+          """;
+
+        @BeforeAll
+        static void gradleProject() throws IOException {
+            try (InputStream is = new ByteArrayInputStream(buildGradle.getBytes(StandardCharsets.UTF_8))) {
+                Files.write(dir.resolve("build.gradle"), readAllBytes(is));
+            }
+            try (InputStream is = new ByteArrayInputStream(settingsGradle.getBytes(StandardCharsets.UTF_8))) {
+                Files.write(dir.resolve("settings.gradle"), readAllBytes(is));
+            }
+
+            OpenRewriteModel model = OpenRewriteModelBuilder.forProjectDirectory(dir.toFile(), dir.resolve("build.gradle").toFile());
+            gradleProject = model.getGradleProject();
+        }
+
+        @Test
+        void managedVersionWithoutExplicitVersionStillPresent() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "com.fasterxml.jackson.core", "jackson-databind"))
+              .as("Spring Boot BOM should contribute jackson-databind to managed versions")
+              .isNotNull();
+        }
+
+        @Test
+        void managedVersionReturnsBomVersionRegardlessOfDeclaredVersion() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "com.fasterxml.jackson.core", "jackson-core"))
+              .as("Managed version should be the BOM version, not the declared 2.99.0")
+              .isNotNull()
+              .isNotEqualTo("2.99.0");
+        }
+
+        @Test
+        void springBootStarterManagedVersionFromBom() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "org.springframework.boot", "spring-boot-starter-web"))
+              .as("Spring Boot starter without version should be managed by BOM")
+              .isNotNull()
+              .isEqualTo("3.4.3");
+            assertThat(sdm.getManagedVersion(null, "org.springframework.boot", "spring-boot-starter-json"))
+              .as("Spring Boot starter managed version should be the BOM version, not the declared 3.99.0")
+              .isEqualTo("3.4.3");
+        }
+
+        @Test
+        void overriddenByDependenciesIsTrue() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.isOverriddenByDependencies())
+              .as("Default overriddenByDependencies should be true")
+              .isTrue();
+        }
+    }
+
+    @SuppressWarnings("NotNullFieldNotInitialized")
+    @Nested
+    @DisabledIf("org.openrewrite.gradle.marker.GradleProjectTest#gradleOlderThan8")
+    class springDependencyManagementConfigurationSpecific {
+        @TempDir
+        static Path dir;
+
+        static GradleProject gradleProject;
+
+        //language=groovy
+        static String buildGradle = """
+          plugins {
+              id 'java'
+              id 'io.spring.dependency-management' version '1.1.7'
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencyManagement {
+              implementation {
+                  dependencies {
+                      dependency 'javax.validation:validation-api:2.0.1.Final'
+                  }
+              }
+          }
+
+          dependencies {
+              implementation 'javax.validation:validation-api'
+          }
+          """;
+
+        //language=groovy
+        static String settingsGradle = """
+          rootProject.name = "sample"
+          """;
+
+        @BeforeAll
+        static void gradleProject() throws IOException {
+            try (InputStream is = new ByteArrayInputStream(buildGradle.getBytes(StandardCharsets.UTF_8))) {
+                Files.write(dir.resolve("build.gradle"), readAllBytes(is));
+            }
+            try (InputStream is = new ByteArrayInputStream(settingsGradle.getBytes(StandardCharsets.UTF_8))) {
+                Files.write(dir.resolve("settings.gradle"), readAllBytes(is));
+            }
+
+            OpenRewriteModel model = OpenRewriteModelBuilder.forProjectDirectory(dir.toFile(), dir.resolve("build.gradle").toFile());
+            gradleProject = model.getGradleProject();
+        }
+
+        @Test
+        void configurationSpecificManagedVersion() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion("implementation", "javax.validation", "validation-api"))
+              .as("Configuration-specific managed version should be retrievable by configuration name")
+              .isEqualTo("2.0.1.Final");
+        }
+
+        @Test
+        void otherConfigurationReturnsNull() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion("runtimeClasspath", "javax.validation", "validation-api"))
+              .as("Configuration not in the dependency management block should return null")
+              .isNull();
+        }
+
+        @Test
+        void globalReturnsNull() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "javax.validation", "validation-api"))
+              .as("Without global dependency management, querying with null configuration should return null")
+              .isNull();
+        }
+
+        @Test
+        void serializable() throws IOException {
+            ObjectMapper m = new RecipeSerializer().getMapper();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            m.writeValue(baos, gradleProject);
+            ByteArrayInputStream bais = new ByteArrayInputStream(baos.toByteArray());
+            GradleProject roundTripped = m.readValue(bais, GradleProject.class);
+            assertThat(roundTripped).isEqualTo(gradleProject);
+        }
+    }
+
+    @SuppressWarnings("NotNullFieldNotInitialized")
+    @Nested
+    @DisabledIf("org.openrewrite.gradle.marker.GradleProjectTest#gradleOlderThan8")
+    class springDependencyManagementGlobalAndConfigurationSpecific {
+        @TempDir
+        static Path dir;
+
+        static GradleProject gradleProject;
+
+        //language=groovy
+        static String buildGradle = """
+          plugins {
+              id 'java'
+              id 'io.spring.dependency-management' version '1.1.7'
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencyManagement {
+              dependencies {
+                  dependency 'org.apache.commons:commons-lang3:3.14.0'
+              }
+              testImplementation {
+                  dependencies {
+                      dependency 'javax.validation:validation-api:2.0.1.Final'
+                  }
+              }
+          }
+
+          dependencies {
+              implementation 'org.apache.commons:commons-lang3'
+              testImplementation 'javax.validation:validation-api'
+          }
+          """;
+
+        //language=groovy
+        static String settingsGradle = """
+          rootProject.name = "sample"
+          """;
+
+        @BeforeAll
+        static void gradleProject() throws IOException {
+            try (InputStream is = new ByteArrayInputStream(buildGradle.getBytes(StandardCharsets.UTF_8))) {
+                Files.write(dir.resolve("build.gradle"), readAllBytes(is));
+            }
+            try (InputStream is = new ByteArrayInputStream(settingsGradle.getBytes(StandardCharsets.UTF_8))) {
+                Files.write(dir.resolve("settings.gradle"), readAllBytes(is));
+            }
+
+            OpenRewriteModel model = OpenRewriteModelBuilder.forProjectDirectory(dir.toFile(), dir.resolve("build.gradle").toFile());
+            gradleProject = model.getGradleProject();
+        }
+
+        @Test
+        void globalManagedVersionAvailableWithNullConfiguration() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "org.apache.commons", "commons-lang3"))
+              .as("Global managed version should be available when querying with null configuration")
+              .isEqualTo("3.14.0");
+        }
+
+        @Test
+        void configurationSpecificManagedVersion() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion("testImplementation", "javax.validation", "validation-api"))
+              .as("Configuration-specific managed version should be retrievable")
+              .isEqualTo("2.0.1.Final");
+        }
+
+        @Test
+        void configurationSpecificNotAvailableGlobally() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion(null, "javax.validation", "validation-api"))
+              .as("Configuration-specific managed version should not be available via global lookup")
+              .isNull();
+        }
+
+        @Test
+        void globalFallbackWhenConfigurationNotSpecific() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm).isNotNull();
+            assertThat(sdm.getManagedVersion("testImplementation", "org.apache.commons", "commons-lang3"))
+              .as("Global managed version should be returned as fallback when configuration has no specific entry")
+              .isEqualTo("3.14.0");
+        }
+    }
+
+    @Nested
+    class noSpringPlugin {
+        @TempDir
+        static Path dir;
+
+        static GradleProject gradleProject;
+
+        //language=groovy
+        static String buildGradle = """
+          plugins {
+              id 'java'
+          }
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencies {
+              implementation 'org.openrewrite:rewrite-java:8.56.0'
+          }
+          """;
+
+        //language=groovy
+        static String settingsGradle = """
+          rootProject.name = "sample"
+          """;
+
+        @BeforeAll
+        static void gradleProject() throws IOException {
+            try (InputStream is = new ByteArrayInputStream(buildGradle.getBytes(StandardCharsets.UTF_8))) {
+                Files.write(dir.resolve("build.gradle"), readAllBytes(is));
+            }
+            try (InputStream is = new ByteArrayInputStream(settingsGradle.getBytes(StandardCharsets.UTF_8))) {
+                Files.write(dir.resolve("settings.gradle"), readAllBytes(is));
+            }
+
+            OpenRewriteModel model = OpenRewriteModelBuilder.forProjectDirectory(dir.toFile(), dir.resolve("build.gradle").toFile());
+            gradleProject = model.getGradleProject();
+        }
+
+        @Test
+        void managedVersionsNullWithoutPlugin() {
+            SpringDependencyManagement sdm = gradleProject.getSpringDependencyManagement();
+            assertThat(sdm)
+              .as("Without the Spring dependency-management plugin, spring dependency management should be null")
+              .isNull();
+        }
+    }
 }
