@@ -24,6 +24,7 @@ import org.openrewrite.maven.table.MavenMetadataFailures;
 import org.openrewrite.maven.trait.MavenDependency;
 import org.openrewrite.maven.tree.*;
 import org.openrewrite.maven.utilities.RetainVersions;
+import org.openrewrite.semver.LatestRelease;
 import org.openrewrite.semver.Semver;
 import org.openrewrite.semver.VersionComparator;
 import org.openrewrite.xml.AddToTagVisitor;
@@ -473,13 +474,17 @@ public class UpgradeDependencyVersion extends ScanningRecipe<UpgradeDependencyVe
                 List<String> bomVersions = getAvailableBomVersions(bomGroupId, bomArtifactId, currentBomVersion, ctx);
 
                 for (String bomVersion : bomVersions) {
-                    String managedVersion = getDependencyVersionFromBom(
-                            bomGroupId, bomArtifactId, bomVersion,
-                            dependencyGroupId, dependencyArtifactId, ctx
-                    );
+                    try {
+                        String managedVersion = getDependencyVersionFromBom(
+                                bomGroupId, bomArtifactId, bomVersion,
+                                dependencyGroupId, dependencyArtifactId, ctx
+                        );
 
-                    if (targetDependencyVersion.equals(managedVersion)) {
-                        return bomVersion;
+                        if (targetDependencyVersion.equals(managedVersion)) {
+                            return bomVersion;
+                        }
+                    } catch (MavenDownloadingException ignored) {
+                        // BOM version listed in metadata but POM not available; skip and try next
                     }
                 }
 
@@ -504,10 +509,14 @@ public class UpgradeDependencyVersion extends ScanningRecipe<UpgradeDependencyVe
                         getResolutionResult().getPom().getRepositories()
                 );
 
+                // Use LatestRelease to filter BOM versions instead of the dependency's versionComparator,
+                // because BOM versioning schemes can differ from dependency versioning schemes
+                // (e.g., jackson-bom uses 2.13.4.20221013 while jackson-databind uses 2.13.4.2)
+                VersionComparator bomVersionComparator = new LatestRelease(null);
                 return metadata.getVersioning().getVersions().stream()
-                        .filter(version -> versionComparator.isValid(currentVersion, version))
-                        .filter(version -> versionComparator.compare(null, currentVersion, version) < 0)
-                        .sorted(versionComparator)
+                        .filter(version -> bomVersionComparator.isValid(currentVersion, version))
+                        .filter(version -> bomVersionComparator.compare(null, currentVersion, version) < 0)
+                        .sorted(bomVersionComparator)
                         .collect(toList());
             }
 
